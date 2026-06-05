@@ -8,6 +8,9 @@ data/ATM22/
 data/LIDC-IDRI/
 data/processed/
 
+results/
+output/
+
 # C extensions
 *.so
 
