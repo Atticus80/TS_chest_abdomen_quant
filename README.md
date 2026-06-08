@@ -57,3 +57,31 @@ ATM’22：气道树精细标注（气道参数）
 LIDC-IDRI：肺结节量化
 
 所有数据集均为公开数据集，已在报告中注明来源。
+
+## Member A: Basic Quantification Module
+
+Member A is responsible for implementing the basic quantitative analysis functions in `src/quantify_basic.py`.
+
+The current module supports the following measurements:
+
+1. Lung volume
+2. Emphysema index
+3. Liver fat infiltration estimation
+
+Each measurement includes both a baseline method and a proposed method.
+
+---
+
+## File Structure
+
+```text
+TS_chest_abdomen_quant/
+│
+├── src/
+│   ├── quantify_basic.py
+│   ├── quantify.py
+│   └── __init__.py
+│
+├── test_quantify_basic.py
+├── outputs/
+└── README.md
