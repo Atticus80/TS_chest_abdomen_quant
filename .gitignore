@@ -3,6 +3,7 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+data/
 data/AMOS/
 data/ATM22/
 data/LIDC-IDRI/
@@ -10,7 +11,7 @@ data/processed/
 
 results/
 output/
-
+outputs/
 # C extensions
 *.so
 
