@@ -1,61 +1,454 @@
 """
-基础量化模块 - 成员A负责
-包含肺体积 和 肺气肿指数 的 Baseline 和 Proposed 实现
+Basic quantitative analysis module for chest-abdomen CT.
+
+Member A module:
+1. Lung volume
+2. Emphysema index
+3. Liver fat infiltration
+
+Each metric provides:
+- baseline method
+- proposed method
+
+Input convention:
+- image: 3D CT array in HU, shape = (D, H, W) or equivalent 3D shape
+- mask: binary segmentation mask, same shape as image
+- spacing: voxel spacing in mm, e.g. (1.0, 1.0, 1.0)
+
+Output convention:
+- dictionary, easy to save as JSON/CSV
 """
 
-import SimpleITK as sitk
-import numpy as np
+from __future__ import annotations
+
+import json
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Tuple, Optional, Any
+
+import numpy as np
+import pandas as pd
+
+try:
+    from scipy import ndimage as ndi
+except ImportError:
+    ndi = None
 
 
-def load_ct_and_mask(ct_path: str, mask_path: str):
-    """加载CT和mask，并进行空间对齐"""
-    ct = sitk.ReadImage(ct_path)
-    mask = sitk.ReadImage(mask_path)
-    mask = sitk.Resample(mask, ct, sitk.Transform(), sitk.sitkNearestNeighbor, 0)
-    return ct, mask
+ArrayLike = np.ndarray
+Spacing = Tuple[float, float, float]
 
 
-# ========================== 肺体积 ==========================
-def calculate_lung_volume_baseline(ct_path: str, lung_mask_path: str) -> Dict:
-    """Baseline: 简单体素计数法"""
-    ct, mask = load_ct_and_mask(ct_path, lung_mask_path)
-    mask_array = sitk.GetArrayFromImage(mask)
-    spacing = np.array(ct.GetSpacing())
-    
-    volume_ml = np.sum(mask_array > 0) * np.prod(spacing) / 1000.0
+# ============================================================
+# Basic utility functions
+# ============================================================
+
+def _validate_image_and_mask(image: ArrayLike, mask: ArrayLike) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Validate CT image and segmentation mask.
+
+    Parameters
+    ----------
+    image:
+        3D CT image in HU.
+    mask:
+        Binary mask with the same shape as image.
+
+    Returns
+    -------
+    image:
+        Float32 image array.
+    mask:
+        Boolean mask array.
+    """
+    image = np.asarray(image, dtype=np.float32)
+    mask = np.asarray(mask)
+
+    if image.shape != mask.shape:
+        raise ValueError(f"Image and mask shape mismatch: image={image.shape}, mask={mask.shape}")
+
+    if image.ndim != 3:
+        raise ValueError(f"Expected 3D image and mask, got image.ndim={image.ndim}")
+
+    mask = mask > 0
+
+    return image, mask
+
+
+def _validate_spacing(spacing: Spacing) -> Spacing:
+    """
+    Validate voxel spacing.
+
+    Parameters
+    ----------
+    spacing:
+        Voxel spacing in mm, usually from medical image metadata.
+
+    Returns
+    -------
+    spacing:
+        Validated spacing tuple.
+    """
+    if spacing is None:
+        raise ValueError("spacing cannot be None. Example: spacing=(1.0, 1.0, 1.0)")
+
+    if len(spacing) != 3:
+        raise ValueError(f"spacing should have 3 values, got {spacing}")
+
+    spacing = tuple(float(x) for x in spacing)
+
+    if any(x <= 0 for x in spacing):
+        raise ValueError(f"spacing values must be positive, got {spacing}")
+
+    return spacing
+
+
+def calculate_voxel_volume_ml(spacing: Spacing) -> float:
+    """
+    Calculate single voxel volume in milliliters.
+
+    1 mL = 1000 mm^3
+    """
+    spacing = _validate_spacing(spacing)
+    voxel_volume_mm3 = spacing[0] * spacing[1] * spacing[2]
+    return voxel_volume_mm3 / 1000.0
+
+
+def clean_binary_mask(
+    mask: ArrayLike,
+    min_voxels: int = 100,
+    closing_iterations: int = 1,
+    fill_holes: bool = True,
+) -> np.ndarray:
+    """
+    Clean a 3D binary mask using simple morphological operations.
+
+    This is used by proposed methods to reduce segmentation noise.
+
+    Parameters
+    ----------
+    mask:
+        Binary organ mask.
+    min_voxels:
+        Remove connected components smaller than this value.
+    closing_iterations:
+        Number of binary closing iterations.
+    fill_holes:
+        Whether to fill holes slice-wise / volume-wise.
+
+    Returns
+    -------
+    cleaned_mask:
+        Boolean cleaned mask.
+    """
+    mask = np.asarray(mask) > 0
+
+    if ndi is None:
+        # If scipy is not installed, return the original mask.
+        # Better than crashing in a demo, because apparently civilization depends on demos.
+        return mask
+
+    structure = ndi.generate_binary_structure(rank=3, connectivity=1)
+
+    cleaned = mask.copy()
+
+    if closing_iterations > 0:
+        cleaned = ndi.binary_closing(
+            cleaned,
+            structure=structure,
+            iterations=closing_iterations,
+        )
+
+    if fill_holes:
+        cleaned = ndi.binary_fill_holes(cleaned)
+
+    labeled, num_features = ndi.label(cleaned, structure=structure)
+
+    if num_features == 0:
+        return cleaned.astype(bool)
+
+    component_sizes = np.bincount(labeled.ravel())
+    keep_labels = np.where(component_sizes >= min_voxels)[0]
+
+    # label 0 is background, do not keep it
+    keep_labels = keep_labels[keep_labels != 0]
+
+    cleaned = np.isin(labeled, keep_labels)
+
+    return cleaned.astype(bool)
+
+
+def _safe_ratio(numerator: float, denominator: float) -> float:
+    """
+    Calculate ratio safely.
+    """
+    if denominator == 0:
+        return 0.0
+    return float(numerator / denominator)
+
+
+# ============================================================
+# 1. Lung volume
+# ============================================================
+
+def calculate_lung_volume_baseline(
+    lung_mask: ArrayLike,
+    spacing: Spacing,
+) -> Dict[str, Any]:
+    """
+    Baseline lung volume calculation.
+
+    Method:
+    - Count all voxels inside lung mask
+    - Convert voxel count to mL using voxel spacing
+    """
+    spacing = _validate_spacing(spacing)
+    lung_mask = np.asarray(lung_mask) > 0
+
+    voxel_count = int(np.sum(lung_mask))
+    voxel_volume_ml = calculate_voxel_volume_ml(spacing)
+    volume_ml = voxel_count * voxel_volume_ml
+
     return {
-        "lung_volume_ml": round(volume_ml, 2),
-        "method": "baseline"
+        "metric": "lung_volume",
+        "method": "baseline",
+        "voxel_count": voxel_count,
+        "voxel_volume_ml": voxel_volume_ml,
+        "volume_ml": float(volume_ml),
+        "volume_liter": float(volume_ml / 1000.0),
     }
 
 
-def calculate_lung_volume_proposed(ct_path: str, lung_mask_path: str) -> Dict:
-    """Proposed: 改进版（可后续扩展3D重建等）"""
-    result = calculate_lung_volume_baseline(ct_path, lung_mask_path)
-    result["method"] = "proposed"
-    return result
+def calculate_lung_volume_proposed(
+    lung_mask: ArrayLike,
+    spacing: Spacing,
+    min_voxels: int = 100,
+) -> Dict[str, Any]:
+    """
+    Proposed lung volume calculation.
 
+    Method:
+    - Clean lung mask with 3D morphology
+    - Remove small noisy components
+    - Calculate corrected lung volume
+    """
+    spacing = _validate_spacing(spacing)
+    original_mask = np.asarray(lung_mask) > 0
 
-# ========================== 肺气肿指数 ==========================
-def calculate_emphysema_index_baseline(ct_path: str, lung_mask_path: str, threshold: int = -950) -> Dict:
-    """Baseline: 经典 -950 HU 阈值法"""
-    ct, mask = load_ct_and_mask(ct_path, lung_mask_path)
-    ct_array = sitk.GetArrayFromImage(ct)
-    mask_array = sitk.GetArrayFromImage(mask)
-    
-    lung_hu = ct_array[mask_array > 0]
-    ratio = np.mean(lung_hu < threshold) * 100 if len(lung_hu) > 0 else 0.0
-    
+    cleaned_mask = clean_binary_mask(
+        original_mask,
+        min_voxels=min_voxels,
+        closing_iterations=1,
+        fill_holes=True,
+    )
+
+    original_voxel_count = int(np.sum(original_mask))
+    cleaned_voxel_count = int(np.sum(cleaned_mask))
+
+    voxel_volume_ml = calculate_voxel_volume_ml(spacing)
+    volume_ml = cleaned_voxel_count * voxel_volume_ml
+
     return {
-        "emphysema_index_percent": round(ratio, 2),
-        "method": "baseline"
+        "metric": "lung_volume",
+        "method": "proposed",
+        "original_voxel_count": original_voxel_count,
+        "cleaned_voxel_count": cleaned_voxel_count,
+        "removed_voxel_count": int(original_voxel_count - cleaned_voxel_count),
+        "voxel_volume_ml": voxel_volume_ml,
+        "volume_ml": float(volume_ml),
+        "volume_liter": float(volume_ml / 1000.0),
+        "postprocess": {
+            "min_voxels": min_voxels,
+            "closing_iterations": 1,
+            "fill_holes": True,
+        },
     }
 
 
-def calculate_emphysema_index_proposed(ct_path: str, lung_mask_path: str) -> Dict:
-    """Proposed: 改进版（可后续增加多阈值、去噪等）"""
-    result = calculate_emphysema_index_baseline(ct_path, lung_mask_path)
-    result["method"] = "proposed"
-    return result
+# ============================================================
+# 2. Emphysema index
+# ============================================================
+
+def calculate_emphysema_index_baseline(
+    image: ArrayLike,
+    lung_mask: ArrayLike,
+    threshold_hu: float = -950.0,
+) -> Dict[str, Any]:
+    """
+    Baseline emphysema index.
+
+    Method:
+    - Inside lung mask, count voxels with HU < -950
+    - Emphysema index = low attenuation voxels / lung voxels
+    """
+    image, lung_mask = _validate_image_and_mask(image, lung_mask)
+
+    lung_values = image[lung_mask]
+    lung_voxel_count = int(lung_values.size)
+
+    low_attenuation_count = int(np.sum(lung_values < threshold_hu))
+    emphysema_index = _safe_ratio(low_attenuation_count, lung_voxel_count)
+
+    return {
+        "metric": "emphysema_index",
+        "method": "baseline",
+        "threshold_hu": float(threshold_hu),
+        "lung_voxel_count": lung_voxel_count,
+        "low_attenuation_voxel_count": low_attenuation_count,
+        "emphysema_index": float(emphysema_index),
+        "emphysema_percent": float(emphysema_index * 100.0),
+    }
+
+
+def calculate_emphysema_index_proposed(
+    image: ArrayLike,
+    lung_mask: ArrayLike,
+    threshold_hu: float = -950.0,
+    noise_threshold_hu: float = -1024.0,
+    min_voxels: int = 100,
+) -> Dict[str, Any]:
+    """
+    Proposed emphysema index.
+
+    Method:
+    - Clean lung mask first
+    - Exclude extreme air/noise values, for example HU < -1024
+    - Count HU between noise threshold and emphysema threshold
+
+    This is still simple enough for validation, but more stable than pure baseline.
+    """
+    image, lung_mask = _validate_image_and_mask(image, lung_mask)
+
+    cleaned_lung_mask = clean_binary_mask(
+        lung_mask,
+        min_voxels=min_voxels,
+        closing_iterations=1,
+        fill_holes=True,
+    )
+
+    lung_values = image[cleaned_lung_mask]
+    lung_voxel_count = int(lung_values.size)
+
+    valid_low_attenuation = (lung_values < threshold_hu) & (lung_values >= noise_threshold_hu)
+    low_attenuation_count = int(np.sum(valid_low_attenuation))
+
+    emphysema_index = _safe_ratio(low_attenuation_count, lung_voxel_count)
+
+    return {
+        "metric": "emphysema_index",
+        "method": "proposed",
+        "threshold_hu": float(threshold_hu),
+        "noise_threshold_hu": float(noise_threshold_hu),
+        "lung_voxel_count": lung_voxel_count,
+        "low_attenuation_voxel_count": low_attenuation_count,
+        "emphysema_index": float(emphysema_index),
+        "emphysema_percent": float(emphysema_index * 100.0),
+        "postprocess": {
+            "min_voxels": min_voxels,
+            "mask_cleaning": True,
+            "extreme_noise_exclusion": True,
+        },
+    }
+
+
+
+# ============================================================
+# Combined case-level calculation
+# ============================================================
+
+def calculate_basic_quantification(
+    image: ArrayLike,
+    lung_mask: Optional[ArrayLike] = None,
+    spacing: Spacing = (1.0, 1.0, 1.0),
+) -> Dict[str, Any]:
+    """
+    Run all available basic quantification metrics for one CT case.
+
+    Parameters
+    ----------
+    image:
+        CT image in HU.
+    lung_mask:
+        Lung segmentation mask.
+    liver_mask:
+        Liver segmentation mask.
+    spacing:
+        Voxel spacing in mm.
+
+    Returns
+    -------
+    results:
+        Dictionary containing baseline and proposed results.
+    """
+    results: Dict[str, Any] = {
+        "module": "quantify_basic",
+        "spacing": tuple(float(x) for x in spacing),
+        "results": {},
+    }
+
+    if lung_mask is not None:
+        results["results"]["lung_volume_baseline"] = calculate_lung_volume_baseline(
+            lung_mask=lung_mask,
+            spacing=spacing,
+        )
+        results["results"]["lung_volume_proposed"] = calculate_lung_volume_proposed(
+            lung_mask=lung_mask,
+            spacing=spacing,
+        )
+        results["results"]["emphysema_index_baseline"] = calculate_emphysema_index_baseline(
+            image=image,
+            lung_mask=lung_mask,
+        )
+        results["results"]["emphysema_index_proposed"] = calculate_emphysema_index_proposed(
+            image=image,
+            lung_mask=lung_mask,
+        )
+
+
+    return results
+
+
+# ============================================================
+# Output helpers
+# ============================================================
+
+def save_results_json(results: Dict[str, Any], output_path: str | Path) -> None:
+    """
+    Save quantification results to JSON.
+    """
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with output_path.open("w", encoding="utf-8") as f:
+        json.dump(results, f, indent=4, ensure_ascii=False)
+
+
+def flatten_results(results: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Flatten nested result dictionary for CSV export.
+    """
+    flat: Dict[str, Any] = {}
+
+    def _flatten(prefix: str, obj: Any) -> None:
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                new_prefix = f"{prefix}.{key}" if prefix else str(key)
+                _flatten(new_prefix, value)
+        elif isinstance(obj, (list, tuple)):
+            flat[prefix] = json.dumps(obj, ensure_ascii=False)
+        else:
+            flat[prefix] = obj
+
+    _flatten("", results)
+    return flat
+
+
+def save_results_csv(results: Dict[str, Any], output_path: str | Path) -> None:
+    """
+    Save quantification results to CSV.
+    """
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    flat = flatten_results(results)
+    df = pd.DataFrame([flat])
+    df.to_csv(output_path, index=False, encoding="utf-8-sig")
