@@ -350,123 +350,6 @@ def calculate_emphysema_index_proposed(
     }
 
 
-# ============================================================
-# 3. Liver fat infiltration
-# ============================================================
-
-def calculate_liver_fat_baseline(
-    image: ArrayLike,
-    liver_mask: ArrayLike,
-) -> Dict[str, Any]:
-    """
-    Baseline liver fat infiltration estimation.
-
-    Method:
-    - Calculate mean HU inside liver mask.
-    - Lower liver HU may suggest higher fat infiltration.
-
-    Note:
-    This is a simple quantitative imaging feature, not a clinical diagnosis.
-    """
-    image, liver_mask = _validate_image_and_mask(image, liver_mask)
-
-    liver_values = image[liver_mask]
-    voxel_count = int(liver_values.size)
-
-    if voxel_count == 0:
-        mean_hu = 0.0
-        std_hu = 0.0
-    else:
-        mean_hu = float(np.mean(liver_values))
-        std_hu = float(np.std(liver_values))
-
-    return {
-        "metric": "liver_fat_infiltration",
-        "method": "baseline",
-        "voxel_count": voxel_count,
-        "mean_hu": mean_hu,
-        "std_hu": std_hu,
-        "interpretation": interpret_liver_fat_by_hu(mean_hu),
-    }
-
-
-def calculate_liver_fat_proposed(
-    image: ArrayLike,
-    liver_mask: ArrayLike,
-    lower_percentile: float = 5.0,
-    upper_percentile: float = 95.0,
-    min_voxels: int = 100,
-) -> Dict[str, Any]:
-    """
-    Proposed liver fat infiltration estimation.
-
-    Method:
-    - Clean liver mask
-    - Remove extreme HU outliers using percentile clipping
-    - Calculate robust mean HU
-    """
-    image, liver_mask = _validate_image_and_mask(image, liver_mask)
-
-    cleaned_liver_mask = clean_binary_mask(
-        liver_mask,
-        min_voxels=min_voxels,
-        closing_iterations=1,
-        fill_holes=True,
-    )
-
-    liver_values = image[cleaned_liver_mask]
-    original_voxel_count = int(np.sum(liver_mask))
-    cleaned_voxel_count = int(liver_values.size)
-
-    if cleaned_voxel_count == 0:
-        robust_mean_hu = 0.0
-        robust_std_hu = 0.0
-        lower_bound = 0.0
-        upper_bound = 0.0
-    else:
-        lower_bound = float(np.percentile(liver_values, lower_percentile))
-        upper_bound = float(np.percentile(liver_values, upper_percentile))
-
-        clipped_values = liver_values[
-            (liver_values >= lower_bound) &
-            (liver_values <= upper_bound)
-        ]
-
-        robust_mean_hu = float(np.mean(clipped_values)) if clipped_values.size > 0 else 0.0
-        robust_std_hu = float(np.std(clipped_values)) if clipped_values.size > 0 else 0.0
-
-    return {
-        "metric": "liver_fat_infiltration",
-        "method": "proposed",
-        "original_voxel_count": original_voxel_count,
-        "cleaned_voxel_count": cleaned_voxel_count,
-        "robust_mean_hu": robust_mean_hu,
-        "robust_std_hu": robust_std_hu,
-        "lower_percentile": float(lower_percentile),
-        "upper_percentile": float(upper_percentile),
-        "hu_clip_range": [lower_bound, upper_bound],
-        "interpretation": interpret_liver_fat_by_hu(robust_mean_hu),
-        "postprocess": {
-            "min_voxels": min_voxels,
-            "mask_cleaning": True,
-            "percentile_outlier_removal": True,
-        },
-    }
-
-
-def interpret_liver_fat_by_hu(mean_hu: float) -> str:
-    """
-    Simple rule-based interpretation for liver attenuation.
-
-    This is only for research/demo output.
-    It should not be used as a clinical diagnosis.
-    """
-    if mean_hu <= 40:
-        return "possible_fatty_liver_low_hu"
-    if mean_hu <= 50:
-        return "borderline_low_liver_hu"
-    return "normal_or_high_liver_hu"
-
 
 # ============================================================
 # Combined case-level calculation
@@ -475,7 +358,6 @@ def interpret_liver_fat_by_hu(mean_hu: float) -> str:
 def calculate_basic_quantification(
     image: ArrayLike,
     lung_mask: Optional[ArrayLike] = None,
-    liver_mask: Optional[ArrayLike] = None,
     spacing: Spacing = (1.0, 1.0, 1.0),
 ) -> Dict[str, Any]:
     """
@@ -521,15 +403,6 @@ def calculate_basic_quantification(
             lung_mask=lung_mask,
         )
 
-    if liver_mask is not None:
-        results["results"]["liver_fat_baseline"] = calculate_liver_fat_baseline(
-            image=image,
-            liver_mask=liver_mask,
-        )
-        results["results"]["liver_fat_proposed"] = calculate_liver_fat_proposed(
-            image=image,
-            liver_mask=liver_mask,
-        )
 
     return results
 

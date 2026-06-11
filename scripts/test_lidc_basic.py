@@ -28,7 +28,6 @@ def main():
     results = run_basic_quantification(
         image=image,
         lung_mask=lung_mask,
-        liver_mask=None,
         spacing=spacing,
     )
 
