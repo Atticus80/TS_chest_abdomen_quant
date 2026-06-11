@@ -77,3 +77,99 @@ Implemented files:
 src/quantify_basic.py
 src/dataset_lidc.py
 scripts/test_lidc_basic.py
+
+## Member B: Medium Quantification Module
+
+The original TS model fine-tuning task has been removed from Member B.
+
+Member B currently focuses on medium-level abdominal CT quantification using AMOS22 CT data and existing segmentation labels.
+
+### Implemented Tasks
+
+Member B is responsible for:
+
+* Liver fat infiltration medium/enhanced quantification
+* Pancreatic parenchymal atrophy quantification
+* No TS model fine-tuning
+
+### Implemented Files
+
+```text
+src/dataset_amos.py
+src/quantify_medium.py
+scripts/test_amos_medium.py
+```
+
+### 1. Liver Fat Infiltration Quantification
+
+Baseline method:
+
+* Calculate the mean HU value inside the liver mask
+
+Proposed method:
+
+* Calculate robust liver HU statistics
+* Use percentile-based HU analysis
+* Calculate low-HU fraction
+* Generate HU histogram features
+
+Main functions:
+
+```python
+calculate_liver_fat_medium_baseline()
+calculate_liver_fat_medium_proposed()
+```
+
+### 2. Pancreatic Parenchymal Atrophy Quantification
+
+Baseline method:
+
+* Calculate pancreas volume from the pancreas segmentation mask
+
+Proposed method:
+
+* Calculate pancreas volume
+* Calculate pancreas HU density statistics
+* Calculate low-density fraction
+* Combine volume and density information for atrophy-related interpretation
+
+Main functions:
+
+```python
+calculate_pancreas_atrophy_baseline()
+calculate_pancreas_atrophy_proposed()
+```
+
+### Dataset
+
+Member B uses the AMOS22 CT dataset.
+
+Default label mapping:
+
+```text
+liver = 6
+pancreas = 10
+```
+
+Please verify the label mapping if the script reports missing labels.
+
+### How to Run
+
+Run the AMOS medium quantification test:
+
+```powershell
+python scripts/test_amos_medium.py
+```
+
+Expected outputs:
+
+```text
+outputs/amos_0001_medium_quant.json
+outputs/amos_0001_medium_quant.csv
+```
+
+### Notes
+
+* This module uses existing AMOS segmentation labels.
+* This module does not train or fine-tune the TS model.
+* `data/` and `outputs/` are ignored by Git and should not be committed.
